@@ -181,6 +181,22 @@ cpu_sample() {
   awk '/^cpu / { idle = $5 + $6; total = 0; for (i = 2; i <= 9; i++) total += $i; print total, idle }' /proc/stat
 }
 
+# linux_mem prints total memory, used memory, total swap and used swap in bytes. Used memory leaves
+# out what the kernel can reclaim and MemAvailable doesn't count: the ZFS cache down to its minimum.
+# Only POSIX awk, for mawk and macOS.
+linux_mem() {
+  local info="${1:-/proc/meminfo}" arc="${2:-/proc/spl/kstat/zfs/arcstats}"
+  [ -r "$arc" ] || arc=/dev/null
+  awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } /^SwapTotal:/ { st = $2 } /^SwapFree:/ { sf = $2 }
+    NF == 3 && $3 ~ /^[0-9]+$/ && $1 == "size" { as = $3; hs = 1 }
+    NF == 3 && $3 ~ /^[0-9]+$/ && $1 == "c_min" { ac = $3; hc = 1 }
+    END {
+      r = (hs && hc && as + 0 > ac + 0) ? int((as - ac) / 1024) : 0
+      u = t - a - r; if (u < 0) u = 0
+      printf "%.0f %.0f %.0f %.0f", t * 1024, u * 1024, st * 1024, (st - sf) * 1024
+    }' "$info" "$arc"
+}
+
 collect_linux() {
   local t1 i1 t2 i2 p1 p2
   read -r t1 i1 <<EOF
@@ -196,8 +212,7 @@ EOF
   cpu=$(awk -v t=$((t2 - t1)) -v i=$((i2 - i1)) 'BEGIN { if (t > 0) printf "%.1f", (1 - i / t) * 100 }')
   cores=$(grep -c '^processor' /proc/cpuinfo)
   read -r mem_total mem_used swap_total swap_used <<EOF
-$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } /^SwapTotal:/ { st = $2 } /^SwapFree:/ { sf = $2 }
-  END { printf "%.0f %.0f %.0f %.0f", t * 1024, (t - a) * 1024, st * 1024, (st - sf) * 1024 }' /proc/meminfo)
+$(linux_mem)
 EOF
   read -r disk_total disk_used <<EOF
 $(df -kP / | awk 'NR == 2 { printf "%.0f %.0f", $2 * 1024, $3 * 1024 }')

@@ -347,3 +347,39 @@ func deref[T any](p *T) any {
 	}
 	return *p
 }
+
+func TestCollector_zfsARC(t *testing.T) {
+	t.Parallel()
+	const hdr = "13 1 0x01 147 39984 1000000 2000000\nname                            type data\n"
+	line := func(key string, v uint64) string { return fmt.Sprintf("%-31s 4    %d\n", key, v) }
+	tests := []struct {
+		name string
+		arc  string
+		want uint64
+	}{
+		{"no ZFS", "", 2 * gib},
+		{"reclaimable cache", hdr + line("size", gib) + line("c_min", gib/4), gib + gib/4},
+		{"not KiB aligned", hdr + line("size", gib+1000) + line("c_min", gib/4), gib + gib/4},
+		{"size below c_min", hdr + line("size", gib/4) + line("c_min", gib), 2 * gib},
+		{"more than is used", hdr + line("size", 4*gib) + line("c_min", 0), 0},
+		{"only size", hdr + line("size", gib), 2 * gib},
+		{"size not a number", hdr + "size 4 abc\n" + line("c_min", 5), 2 * gib},
+		{"c_min not a number", hdr + line("size", gib) + "c_min 4 x\n", 2 * gib},
+		{"last line wins", hdr + "size 4 1\n" + line("size", gib) + line("c_min", gib/4), gib + gib/4},
+		{"empty file", "\n", 2 * gib},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sys := newFake()
+			sys.change(map[string]string{"proc/spl/kstat/zfs/arcstats": tt.arc})
+			s := collect(t, sys, 1, nil)[0].Sample
+			if s == nil {
+				t.Fatal("no sample")
+			}
+			if want := (hostmetrics.Usage{Used: tt.want, Total: 8 * gib}); s.Mem != want {
+				t.Errorf("Mem = %+v, want %+v", s.Mem, want)
+			}
+		})
+	}
+}

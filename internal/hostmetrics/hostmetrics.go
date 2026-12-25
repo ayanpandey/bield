@@ -275,7 +275,8 @@ func (r *reader) cpu() (cpuTimes, error) {
 }
 
 // memory reads memory and swap from /proc/meminfo. Used memory is what isn't
-// available, so the page cache doesn't count.
+// available, so neither the page cache nor the reclaimable part of the ZFS
+// cache counts. The kernel's MemAvailable leaves out the latter.
 func (r *reader) memory() (mem Usage, swap *Usage, err error) {
 	text, err := r.read("proc/meminfo")
 	if err != nil {
@@ -300,11 +301,41 @@ func (r *reader) memory() (mem Usage, swap *Usage, err error) {
 	if !ok || !ok2 || total == 0 {
 		return Usage{}, nil, errors.New("no MemTotal or MemAvailable in /proc/meminfo")
 	}
+	arc, _ := r.read("proc/spl/kstat/zfs/arcstats") // absent without ZFS
+	avail += arcReclaimableKiB(arc)
 	mem = Usage{Used: (total - min(avail, total)) * 1024, Total: total * 1024}
 	if st, sf := kb["SwapTotal"], kb["SwapFree"]; st > 0 {
 		swap = &Usage{Used: (st - min(sf, st)) * 1024, Total: st * 1024}
 	}
 	return mem, swap, nil
+}
+
+// arcReclaimableKiB returns how much of the ZFS ARC can be given back to the
+// system, in KiB: its size down to c_min. text is
+// /proc/spl/kstat/zfs/arcstats, and anything unexpected gives 0.
+func arcReclaimableKiB(text string) uint64 {
+	var size, cmin uint64
+	var haveSize, haveMin bool
+	for line := range strings.Lines(text) {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		v, err := strconv.ParseUint(f[2], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch f[0] {
+		case "size":
+			size, haveSize = v, true
+		case "c_min":
+			cmin, haveMin = v, true
+		}
+	}
+	if !haveSize || !haveMin || size <= cmin {
+		return 0
+	}
+	return (size - cmin) / 1024
 }
 
 // load reads the load averages and the number of processes from
